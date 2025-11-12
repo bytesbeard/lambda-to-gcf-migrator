@@ -1,158 +1,266 @@
-"""AWS Lambda handler signature detection and parsing module."""
+"""AWS Lambda handler signature detection and mapping to GCP Cloud Functions."""
 
 import re
 from dataclasses import dataclass
-from enum import Enum
 from typing import Optional
-
-
-class LambdaHandlerType(Enum):
-    """Types of AWS Lambda handler signatures."""
-    REQUEST_HANDLER = "RequestHandler"
-    REQUEST_STREAM_HANDLER = "RequestStreamHandler"
-    SIMPLE_HANDLER = "SimpleHandler"
-    UNKNOWN = "Unknown"
+from pathlib import Path
 
 
 @dataclass
-class HandlerSignature:
-    """Represents a detected Lambda handler signature."""
+class LambdaHandler:
+    """Represents a detected AWS Lambda handler."""
     class_name: str
     method_name: str
-    handler_type: LambdaHandlerType
-    input_type: Optional[str] = None
-    output_type: Optional[str] = None
-    package_name: Optional[str] = None
-    
-    @property
-    def full_handler_path(self) -> str:
-        """Return the full handler path as used in Lambda configuration."""
-        if self.package_name:
-            return f"{self.package_name}.{self.class_name}::{self.method_name}"
-        return f"{self.class_name}::{self.method_name}"
+    input_type: Optional[str]
+    output_type: Optional[str]
+    context_param: bool
+    file_path: str
+    implements_interface: Optional[str] = None
+
+
+@dataclass
+class GCFEntryPoint:
+    """Represents a GCP Cloud Function entry point."""
+    class_name: str
+    function_type: str  # 'http' or 'background'
+    trigger_type: Optional[str]
+    method_signature: str
+
+
+class HandlerDetectionError(Exception):
+    """Raised when handler detection fails."""
+    pass
 
 
 class HandlerDetector:
-    """Detects and parses AWS Lambda handler signatures from Java source code."""
+    """Detects AWS Lambda handlers in Java source files."""
     
-    # Regex patterns for detecting Lambda handlers
-    PATTERNS = {
-        'package': r'package\s+([\w.]+)\s*;',
-        'class_declaration': r'public\s+class\s+(\w+)',
-        'implements_request_handler': r'implements\s+RequestHandler\s*<\s*([\w<>,\s]+)\s*,\s*([\w<>,\s]+)\s*>',
-        'implements_request_stream_handler': r'implements\s+RequestStreamHandler',
-        'handler_method': r'public\s+([\w<>,\s]+)\s+handleRequest\s*\(([^)]+)\)',
-        'lambda_handler_annotation': r'@LambdaHandler',
-    }
+    # Lambda handler interfaces
+    LAMBDA_INTERFACES = [
+        'RequestHandler',
+        'RequestStreamHandler',
+    ]
+    
+    # Common Lambda handler method pattern
+    HANDLER_METHOD_PATTERN = re.compile(
+        r'public\s+(?P<return_type>[\w<>,\s]+)\s+'
+        r'handleRequest\s*\(\s*'
+        r'(?P<params>[^)]+)\s*\)',
+        re.MULTILINE
+    )
+    
+    # Class declaration pattern
+    CLASS_PATTERN = re.compile(
+        r'public\s+class\s+(?P<class_name>\w+)'
+        r'(?:\s+implements\s+(?P<interfaces>[\w<>,\s]+))?',
+        re.MULTILINE
+    )
     
     def __init__(self):
-        self._compiled_patterns = {
-            name: re.compile(pattern, re.MULTILINE | re.DOTALL)
-            for name, pattern in self.PATTERNS.items()
-        }
+        self._detected_handlers: list[LambdaHandler] = []
     
-    def detect_handler(self, java_source: str) -> Optional[HandlerSignature]:
-        """Detect Lambda handler signature from Java source code.
+    def detect_handlers(self, java_source: str, file_path: str = "unknown") -> list[LambdaHandler]:
+        """Detect Lambda handlers in Java source code.
         
         Args:
-            java_source: The Java source code to analyze.
+            java_source: The Java source code to analyze
+            file_path: Path to the source file for error reporting
             
         Returns:
-            HandlerSignature if a handler is detected, None otherwise.
+            List of detected LambdaHandler objects
+            
+        Raises:
+            HandlerDetectionError: If source code cannot be parsed
         """
-        package_name = self._extract_package(java_source)
-        class_name = self._extract_class_name(java_source)
+        if not java_source or not java_source.strip():
+            raise HandlerDetectionError(
+                f"Empty or whitespace-only source provided for {file_path}"
+            )
         
-        if not class_name:
-            return None
+        handlers = []
         
-        # Check for RequestHandler implementation
-        handler_type, input_type, output_type = self._detect_handler_type(java_source)
+        # Find all class declarations
+        class_matches = list(self.CLASS_PATTERN.finditer(java_source))
         
-        if handler_type == LambdaHandlerType.UNKNOWN:
-            # Try to detect from method signature alone
-            method_info = self._extract_handler_method(java_source)
-            if method_info:
-                return HandlerSignature(
+        if not class_matches:
+            # Not necessarily an error - file might not contain classes
+            return handlers
+        
+        for class_match in class_matches:
+            class_name = class_match.group('class_name')
+            interfaces_str = class_match.group('interfaces') or ''
+            
+            # Check if implements Lambda interface
+            implements_lambda = None
+            for interface in self.LAMBDA_INTERFACES:
+                if interface in interfaces_str:
+                    implements_lambda = interface
+                    break
+            
+            # Find handleRequest methods
+            handler_matches = list(self.HANDLER_METHOD_PATTERN.finditer(java_source))
+            
+            for handler_match in handler_matches:
+                return_type = handler_match.group('return_type').strip()
+                params_str = handler_match.group('params').strip()
+                
+                try:
+                    input_type, has_context = self._parse_parameters(params_str)
+                except ValueError as e:
+                    raise HandlerDetectionError(
+                        f"Failed to parse handler parameters in {file_path}: {e}"
+                    )
+                
+                handler = LambdaHandler(
                     class_name=class_name,
-                    method_name="handleRequest",
-                    handler_type=LambdaHandlerType.SIMPLE_HANDLER,
-                    input_type=method_info.get('input_type'),
-                    output_type=method_info.get('output_type'),
-                    package_name=package_name
+                    method_name='handleRequest',
+                    input_type=input_type,
+                    output_type=return_type if return_type != 'void' else None,
+                    context_param=has_context,
+                    file_path=file_path,
+                    implements_interface=implements_lambda
                 )
-            return None
+                handlers.append(handler)
         
-        return HandlerSignature(
-            class_name=class_name,
-            method_name="handleRequest",
-            handler_type=handler_type,
-            input_type=input_type,
-            output_type=output_type,
-            package_name=package_name
+        self._detected_handlers.extend(handlers)
+        return handlers
+    
+    def _parse_parameters(self, params_str: str) -> tuple[Optional[str], bool]:
+        """Parse handler method parameters.
+        
+        Args:
+            params_str: The parameter string from the method signature
+            
+        Returns:
+            Tuple of (input_type, has_context)
+            
+        Raises:
+            ValueError: If parameters cannot be parsed
+        """
+        if not params_str.strip():
+            raise ValueError("Empty parameter list")
+        
+        # Split parameters by comma, handling generic types
+        params = self._split_parameters(params_str)
+        
+        if len(params) == 0:
+            raise ValueError("No parameters found in handler method")
+        
+        input_type = None
+        has_context = False
+        
+        for param in params:
+            param = param.strip()
+            if not param:
+                continue
+                
+            # Check for Context parameter
+            if 'Context' in param:
+                has_context = True
+            elif 'InputStream' in param:
+                input_type = 'InputStream'
+            elif 'OutputStream' in param:
+                continue  # Output stream, not input
+            else:
+                # Extract the type (first word or generic type)
+                type_match = re.match(r'([\w<>,\s]+)\s+\w+$', param)
+                if type_match:
+                    input_type = type_match.group(1).strip()
+        
+        return input_type, has_context
+    
+    def _split_parameters(self, params_str: str) -> list[str]:
+        """Split parameter string handling nested generics.
+        
+        Args:
+            params_str: The parameter string to split
+            
+        Returns:
+            List of individual parameter strings
+        """
+        params = []
+        current = []
+        depth = 0
+        
+        for char in params_str:
+            if char == '<':
+                depth += 1
+                current.append(char)
+            elif char == '>':
+                depth -= 1
+                current.append(char)
+            elif char == ',' and depth == 0:
+                params.append(''.join(current))
+                current = []
+            else:
+                current.append(char)
+        
+        if current:
+            params.append(''.join(current))
+        
+        return params
+    
+    def map_to_gcf(self, handler: LambdaHandler) -> GCFEntryPoint:
+        """Map a Lambda handler to a GCF entry point.
+        
+        Args:
+            handler: The Lambda handler to map
+            
+        Returns:
+            Corresponding GCF entry point configuration
+        """
+        # Determine function type based on handler signature
+        if handler.implements_interface == 'RequestStreamHandler':
+            function_type = 'http'
+            trigger_type = 'http'
+            method_signature = self._generate_http_signature(handler)
+        elif handler.input_type and 'APIGateway' in handler.input_type:
+            function_type = 'http'
+            trigger_type = 'http'
+            method_signature = self._generate_http_signature(handler)
+        else:
+            function_type = 'background'
+            trigger_type = self._infer_trigger_type(handler)
+            method_signature = self._generate_background_signature(handler)
+        
+        return GCFEntryPoint(
+            class_name=handler.class_name,
+            function_type=function_type,
+            trigger_type=trigger_type,
+            method_signature=method_signature
         )
     
-    def _extract_package(self, java_source: str) -> Optional[str]:
-        """Extract package name from Java source."""
-        match = self._compiled_patterns['package'].search(java_source)
-        return match.group(1) if match else None
+    def _generate_http_signature(self, handler: LambdaHandler) -> str:
+        """Generate GCF HTTP function signature."""
+        return f"public void service(HttpRequest request, HttpResponse response) throws Exception"
     
-    def _extract_class_name(self, java_source: str) -> Optional[str]:
-        """Extract class name from Java source."""
-        match = self._compiled_patterns['class_declaration'].search(java_source)
-        return match.group(1) if match else None
+    def _generate_background_signature(self, handler: LambdaHandler) -> str:
+        """Generate GCF background function signature."""
+        event_type = handler.input_type or 'String'
+        return f"public void accept({event_type} event, Context context)"
     
-    def _detect_handler_type(self, java_source: str) -> tuple:
-        """Detect the type of Lambda handler and extract type parameters.
-        
-        Returns:
-            Tuple of (handler_type, input_type, output_type)
-        """
-        # Check for RequestHandler<Input, Output>
-        match = self._compiled_patterns['implements_request_handler'].search(java_source)
-        if match:
-            input_type = match.group(1).strip()
-            output_type = match.group(2).strip()
-            return (LambdaHandlerType.REQUEST_HANDLER, input_type, output_type)
-        
-        # Check for RequestStreamHandler
-        if self._compiled_patterns['implements_request_stream_handler'].search(java_source):
-            return (LambdaHandlerType.REQUEST_STREAM_HANDLER, "InputStream", "OutputStream")
-        
-        return (LambdaHandlerType.UNKNOWN, None, None)
-    
-    def _extract_handler_method(self, java_source: str) -> Optional[dict]:
-        """Extract handler method signature details."""
-        match = self._compiled_patterns['handler_method'].search(java_source)
-        if not match:
+    def _infer_trigger_type(self, handler: LambdaHandler) -> Optional[str]:
+        """Infer GCF trigger type from Lambda input type."""
+        if not handler.input_type:
             return None
         
-        return_type = match.group(1).strip()
-        params = match.group(2).strip()
+        input_lower = handler.input_type.lower()
         
-        # Parse parameters to extract input type
-        input_type = None
-        param_parts = params.split(',')
-        if param_parts:
-            first_param = param_parts[0].strip()
-            type_parts = first_param.rsplit(' ', 1)
-            if len(type_parts) >= 1:
-                input_type = type_parts[0].strip()
+        if 's3' in input_lower:
+            return 'google.storage.object.finalize'
+        elif 'sns' in input_lower or 'sqs' in input_lower:
+            return 'google.pubsub.topic.publish'
+        elif 'dynamodb' in input_lower:
+            return 'google.firestore.document.write'
+        elif 'scheduled' in input_lower or 'cloudwatch' in input_lower:
+            return 'google.pubsub.topic.publish'  # Cloud Scheduler via Pub/Sub
         
-        return {
-            'output_type': return_type,
-            'input_type': input_type
-        }
+        return None
     
-    def get_gcp_entry_point_suggestion(self, signature: HandlerSignature) -> str:
-        """Suggest a GCP Cloud Function entry point based on the Lambda handler.
-        
-        Args:
-            signature: The detected Lambda handler signature.
-            
-        Returns:
-            Suggested GCP entry point string.
-        """
-        if signature.package_name:
-            return f"{signature.package_name}.{signature.class_name}"
-        return signature.class_name
+    def get_all_detected_handlers(self) -> list[LambdaHandler]:
+        """Return all handlers detected so far."""
+        return self._detected_handlers.copy()
+    
+    def clear(self) -> None:
+        """Clear detected handlers."""
+        self._detected_handlers.clear()
