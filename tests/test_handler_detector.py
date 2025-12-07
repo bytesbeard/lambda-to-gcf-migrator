@@ -1,225 +1,191 @@
-"""Tests for the Lambda handler detector."""
+"""Tests for the handler detector module."""
 
 import pytest
 from lambda_to_gcf_migrator.handler_detector import (
     HandlerDetector,
-    LambdaHandler,
-    GCFEntryPoint,
-    HandlerDetectionError
+    HandlerType,
+    LambdaHandler
 )
 
 
 class TestHandlerDetector:
-    """Test cases for HandlerDetector."""
-    
-    @pytest.fixture
-    def detector(self):
-        """Create a fresh detector for each test."""
-        return HandlerDetector()
-    
-    def test_detect_simple_request_handler(self, detector):
-        """Test detection of a simple RequestHandler implementation."""
-        java_source = '''
-        package com.example;
+    """Test suite for HandlerDetector class."""
+
+    def setup_method(self):
+        """Set up test fixtures."""
+        self.detector = HandlerDetector()
+
+    def test_detect_request_handler(self):
+        """Test detection of RequestHandler implementation."""
+        java_code = '''
+        package com.example.lambda;
         
         import com.amazonaws.services.lambda.runtime.Context;
         import com.amazonaws.services.lambda.runtime.RequestHandler;
         
-        public class MyHandler implements RequestHandler<String, String> {
-            public String handleRequest(String input, Context context) {
-                return "Hello, " + input;
-            }
-        }
-        '''
-        
-        handlers = detector.detect_handlers(java_source, "MyHandler.java")
-        
-        assert len(handlers) == 1
-        assert handlers[0].class_name == "MyHandler"
-        assert handlers[0].method_name == "handleRequest"
-        assert handlers[0].input_type == "String"
-        assert handlers[0].output_type == "String"
-        assert handlers[0].context_param is True
-        assert handlers[0].implements_interface == "RequestHandler"
-    
-    def test_detect_stream_handler(self, detector):
-        """Test detection of RequestStreamHandler."""
-        java_source = '''
-        public class StreamHandler implements RequestStreamHandler {
-            public void handleRequest(InputStream input, OutputStream output, Context context) {
-                // Process stream
-            }
-        }
-        '''
-        
-        handlers = detector.detect_handlers(java_source, "StreamHandler.java")
-        
-        assert len(handlers) == 1
-        assert handlers[0].class_name == "StreamHandler"
-        assert handlers[0].input_type == "InputStream"
-        assert handlers[0].output_type is None
-        assert handlers[0].implements_interface == "RequestStreamHandler"
-    
-    def test_detect_api_gateway_handler(self, detector):
-        """Test detection of API Gateway proxy handler."""
-        java_source = '''
-        public class ApiHandler implements RequestHandler<APIGatewayProxyRequestEvent, APIGatewayProxyResponseEvent> {
-            public APIGatewayProxyResponseEvent handleRequest(APIGatewayProxyRequestEvent request, Context context) {
+        public class MyLambdaHandler implements RequestHandler<APIGatewayProxyRequestEvent, APIGatewayProxyResponseEvent> {
+            @Override
+            public APIGatewayProxyResponseEvent handleRequest(APIGatewayProxyRequestEvent input, Context context) {
                 return new APIGatewayProxyResponseEvent();
             }
         }
         '''
         
-        handlers = detector.detect_handlers(java_source, "ApiHandler.java")
+        handlers = self.detector.detect_handlers(java_code)
         
         assert len(handlers) == 1
-        assert "APIGateway" in handlers[0].input_type
-    
-    def test_map_to_gcf_http(self, detector):
-        """Test mapping Lambda handler to GCF HTTP function."""
+        assert handlers[0].class_name == "MyLambdaHandler"
+        assert handlers[0].handler_type == HandlerType.REQUEST_HANDLER
+        assert handlers[0].input_type == "APIGatewayProxyRequestEvent"
+        assert handlers[0].output_type == "APIGatewayProxyResponseEvent"
+        assert handlers[0].package_name == "com.example.lambda"
+
+    def test_detect_stream_handler(self):
+        """Test detection of RequestStreamHandler implementation."""
+        java_code = '''
+        package com.example.stream;
+        
+        import com.amazonaws.services.lambda.runtime.RequestStreamHandler;
+        
+        public class StreamProcessor implements RequestStreamHandler {
+            @Override
+            public void handleRequest(InputStream input, OutputStream output, Context context) {
+            }
+        }
+        '''
+        
+        handlers = self.detector.detect_handlers(java_code)
+        
+        assert len(handlers) == 1
+        assert handlers[0].class_name == "StreamProcessor"
+        assert handlers[0].handler_type == HandlerType.REQUEST_STREAM_HANDLER
+
+    def test_detect_simple_handler(self):
+        """Test detection of simple handler method without interface."""
+        java_code = '''
+        package com.example;
+        
+        public class SimpleFunction {
+            public String handleRequest(Map<String, Object> input, Context context) {
+                return "Hello";
+            }
+        }
+        '''
+        
+        handlers = self.detector.detect_handlers(java_code)
+        
+        assert len(handlers) == 1
+        assert handlers[0].class_name == "SimpleFunction"
+        assert handlers[0].handler_type == HandlerType.SIMPLE_HANDLER
+
+    def test_to_gcf_entry_point(self):
+        """Test GCF entry point generation."""
+        handler = LambdaHandler(
+            class_name="MyHandler",
+            method_name="handleRequest",
+            handler_type=HandlerType.REQUEST_HANDLER,
+            package_name="com.example"
+        )
+        
+        assert handler.to_gcf_entry_point() == "com.example.MyHandler"
+
+    def test_to_gcf_entry_point_no_package(self):
+        """Test GCF entry point generation without package."""
+        handler = LambdaHandler(
+            class_name="MyHandler",
+            method_name="handleRequest",
+            handler_type=HandlerType.REQUEST_HANDLER
+        )
+        
+        assert handler.to_gcf_entry_point() == "MyHandler"
+
+    def test_map_to_gcf_signature(self):
+        """Test mapping Lambda handler to GCF signature."""
         handler = LambdaHandler(
             class_name="ApiHandler",
             method_name="handleRequest",
+            handler_type=HandlerType.REQUEST_HANDLER,
             input_type="APIGatewayProxyRequestEvent",
             output_type="APIGatewayProxyResponseEvent",
-            context_param=True,
-            file_path="ApiHandler.java",
-            implements_interface="RequestHandler"
+            package_name="com.example"
         )
         
-        gcf = detector.map_to_gcf(handler)
+        gcf_config = self.detector.map_to_gcf_signature(handler)
         
-        assert gcf.function_type == "http"
-        assert gcf.trigger_type == "http"
-        assert "HttpRequest" in gcf.method_signature
-    
-    def test_map_to_gcf_s3_trigger(self, detector):
-        """Test mapping S3 triggered Lambda to GCS triggered GCF."""
+        assert gcf_config["entry_point"] == "com.example.ApiHandler"
+        assert gcf_config["function_name"] == "api-handler"
+        assert gcf_config["runtime"] == "java17"
+        assert gcf_config["trigger_type"] == "http"
+
+    def test_infer_trigger_type_s3(self):
+        """Test trigger type inference for S3 events."""
         handler = LambdaHandler(
-            class_name="S3Handler",
+            class_name="S3Processor",
             method_name="handleRequest",
-            input_type="S3Event",
-            output_type="String",
-            context_param=True,
-            file_path="S3Handler.java",
-            implements_interface="RequestHandler"
+            handler_type=HandlerType.REQUEST_HANDLER,
+            input_type="S3Event"
         )
         
-        gcf = detector.map_to_gcf(handler)
-        
-        assert gcf.function_type == "background"
-        assert gcf.trigger_type == "google.storage.object.finalize"
-    
-    def test_map_to_gcf_sns_trigger(self, detector):
-        """Test mapping SNS triggered Lambda to Pub/Sub triggered GCF."""
+        gcf_config = self.detector.map_to_gcf_signature(handler)
+        assert gcf_config["trigger_type"] == "google.cloud.storage"
+
+    def test_infer_trigger_type_sns(self):
+        """Test trigger type inference for SNS events."""
         handler = LambdaHandler(
-            class_name="SnsHandler",
+            class_name="SnsProcessor",
             method_name="handleRequest",
-            input_type="SNSEvent",
-            output_type=None,
-            context_param=True,
-            file_path="SnsHandler.java",
-            implements_interface="RequestHandler"
+            handler_type=HandlerType.REQUEST_HANDLER,
+            input_type="SNSEvent"
         )
         
-        gcf = detector.map_to_gcf(handler)
+        gcf_config = self.detector.map_to_gcf_signature(handler)
+        assert gcf_config["trigger_type"] == "google.cloud.pubsub"
+
+    def test_detect_handlers_empty_source_raises_error(self):
+        """Test that empty source code raises ValueError."""
+        with pytest.raises(ValueError, match="cannot be empty"):
+            self.detector.detect_handlers("")
+
+    def test_detect_handlers_whitespace_only_raises_error(self):
+        """Test that whitespace-only source code raises ValueError."""
+        with pytest.raises(ValueError, match="cannot be empty"):
+            self.detector.detect_handlers("   \n\t  ")
+
+    def test_detect_handlers_none_raises_error(self):
+        """Test that None source code raises ValueError."""
+        with pytest.raises(ValueError, match="cannot be empty"):
+            self.detector.detect_handlers(None)
+
+    def test_map_to_gcf_signature_none_handler_raises_error(self):
+        """Test that None handler raises ValueError."""
+        with pytest.raises(ValueError, match="cannot be None"):
+            self.detector.map_to_gcf_signature(None)
+
+    def test_function_name_conversion(self):
+        """Test class name to function name conversion."""
+        handler = LambdaHandler(
+            class_name="MyAwesomeLambdaHandler",
+            method_name="handleRequest",
+            handler_type=HandlerType.REQUEST_HANDLER
+        )
         
-        assert gcf.function_type == "background"
-        assert gcf.trigger_type == "google.pubsub.topic.publish"
-    
-    def test_empty_source_raises_error(self, detector):
-        """Test that empty source raises HandlerDetectionError."""
-        with pytest.raises(HandlerDetectionError) as exc_info:
-            detector.detect_handlers("", "empty.java")
-        
-        assert "Empty or whitespace-only source" in str(exc_info.value)
-        assert "empty.java" in str(exc_info.value)
-    
-    def test_whitespace_only_source_raises_error(self, detector):
-        """Test that whitespace-only source raises HandlerDetectionError."""
-        with pytest.raises(HandlerDetectionError) as exc_info:
-            detector.detect_handlers("   \n\t  ", "whitespace.java")
-        
-        assert "Empty or whitespace-only source" in str(exc_info.value)
-    
-    def test_no_class_returns_empty_list(self, detector):
-        """Test that source without classes returns empty list."""
-        java_source = '''
+        gcf_config = self.detector.map_to_gcf_signature(handler)
+        assert gcf_config["function_name"] == "my-awesome-lambda-handler"
+
+    def test_detect_handler_with_generic_types(self):
+        """Test detection of handler with complex generic types."""
+        java_code = '''
         package com.example;
         
-        // Just some comments
-        import java.util.List;
-        '''
-        
-        handlers = detector.detect_handlers(java_source, "noclass.java")
-        assert handlers == []
-    
-    def test_class_without_handler_returns_empty(self, detector):
-        """Test that class without handleRequest returns empty list."""
-        java_source = '''
-        public class NotAHandler {
-            public void doSomething() {
-                // Not a Lambda handler
-            }
-        }
-        '''
-        
-        handlers = detector.detect_handlers(java_source, "NotAHandler.java")
-        assert handlers == []
-    
-    def test_generic_type_parameters(self, detector):
-        """Test handling of complex generic type parameters."""
-        java_source = '''
-        public class ComplexHandler implements RequestHandler<Map<String, Object>, List<String>> {
+        public class GenericHandler implements RequestHandler<Map<String, Object>, List<String>> {
             public List<String> handleRequest(Map<String, Object> input, Context context) {
-                return new ArrayList<>();
+                return null;
             }
         }
         '''
         
-        handlers = detector.detect_handlers(java_source, "ComplexHandler.java")
+        handlers = self.detector.detect_handlers(java_code)
         
         assert len(handlers) == 1
-        assert "Map<String, Object>" in handlers[0].input_type
-    
-    def test_get_all_detected_handlers(self, detector):
-        """Test accumulation of handlers across multiple calls."""
-        source1 = '''
-        public class Handler1 implements RequestHandler<String, String> {
-            public String handleRequest(String input, Context context) {
-                return input;
-            }
-        }
-        '''
-        
-        source2 = '''
-        public class Handler2 implements RequestHandler<Integer, Integer> {
-            public Integer handleRequest(Integer input, Context context) {
-                return input;
-            }
-        }
-        '''
-        
-        detector.detect_handlers(source1, "Handler1.java")
-        detector.detect_handlers(source2, "Handler2.java")
-        
-        all_handlers = detector.get_all_detected_handlers()
-        assert len(all_handlers) == 2
-        assert all_handlers[0].class_name == "Handler1"
-        assert all_handlers[1].class_name == "Handler2"
-    
-    def test_clear_handlers(self, detector):
-        """Test clearing detected handlers."""
-        source = '''
-        public class Handler implements RequestHandler<String, String> {
-            public String handleRequest(String input, Context context) {
-                return input;
-            }
-        }
-        '''
-        
-        detector.detect_handlers(source, "Handler.java")
-        assert len(detector.get_all_detected_handlers()) == 1
-        
-        detector.clear()
-        assert len(detector.get_all_detected_handlers()) == 0
+        assert handlers[0].input_type == "Map<String, Object>"
+        assert handlers[0].output_type == "List<String>"
